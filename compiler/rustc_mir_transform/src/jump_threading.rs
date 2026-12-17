@@ -52,6 +52,7 @@
 //! [libfirm]: <https://pp.ipd.kit.edu/uploads/publikationen/priesner17masterarbeit.pdf>
 
 use itertools::Itertools as _;
+use rustc_attr_ir::InlineAttr;
 use rustc_const_eval::const_eval::DummyMachine;
 use rustc_const_eval::interpret::{ImmTy, Immediate, InterpCx, OpTy, Projectable};
 use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxIndexSet};
@@ -870,6 +871,20 @@ fn remove_costly_conditions<'tcx>(
     let mut cost = |bb: BasicBlock| -> u8 {
         let c = *costs[bb].get_or_insert_with(|| {
             let bbdata = &basic_blocks[bb];
+            // LLVM gives local functions with a single call site an inlining bonus.
+            // Avoid losing it by duplicating a call that LLVM may inline.
+            if let TerminatorKind::Call { func, .. } = &bbdata.terminator.kind
+                && let Some((def_id, _)) = func.const_fn_def()
+                && def_id.is_local()
+                && tcx.is_mir_available(def_id)
+                && tcx.intrinsic(def_id).is_none()
+                && let attrs = tcx.codegen_fn_attrs(def_id)
+                && matches!(attrs.inline, InlineAttr::None | InlineAttr::Hint)
+                && !attrs.optimize.do_not_optimize()
+                && !attrs.contains_extern_indicator()
+            {
+                return MAX_COST;
+            }
             let mut cost = CostChecker::new(tcx, typing_env, None, body);
             cost.visit_basic_block_data(bb, bbdata);
             cost.cost().try_into().unwrap_or(MAX_COST)
