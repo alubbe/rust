@@ -5,5 +5,10 @@
 #[rustc_force_inline]
 fn f() {}
 fn g<T: FnOnce()>(t: T) { t(); }
+// Regression test for <https://github.com/rust-lang/rust/issues/164080>.
+fn h<T: Fn()>(t: &T) { t(); }
 
-fn main() { g(f); }
+fn main() {
+    g(f);
+    h(&f);
+}
