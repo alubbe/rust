@@ -1,4 +1,4 @@
-//! Optimizes the functions of the crate in a single query, so that the MIR inliner can use the
+//! Runs the MIR inliner on the functions of the crate in a single query, so that it can use the
 //! optimized MIR of a callee from this crate.
 //!
 //! Asking the `optimized_mir` query for such a callee is a query cycle if optimizing the callee
@@ -7,6 +7,10 @@
 //! functions are in a call cycle: a strongly connected component of the graph of these
 //! requests, found with Tarjan's algorithm. As no function is inlined into another function of
 //! its call cycle, the result does not depend on the order in which the functions are started.
+//!
+//! The optimization passes after the inliner do not ask for the MIR of other functions. They
+//! run in this query on the functions whose MIR the inliner asks for, and in `optimized_mir`
+//! on all others.
 
 use std::cell::RefCell;
 
@@ -15,13 +19,16 @@ use rustc_data_structures::fx::FxIndexSet;
 use rustc_hir as hir;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{LocalDefId, LocalDefIdMap};
-use rustc_middle::mir::Body;
+use rustc_middle::mir::{Body, BodyOptimizedWithCrate};
 use rustc_middle::ty::TyCtxt;
 
-use crate::{cross_crate_inline, inline, inner_optimized_mir};
+use crate::{
+    cross_crate_inline, inline, mir_before_optimizations, optimized_mir_after_inlining,
+    run_optimization_passes_through_inlining,
+};
 
-/// Whether `def_id` is optimized by `optimized_mir_of_crate`, which is the case for the
-/// functions that the MIR inliner runs on.
+/// Whether `def_id` is optimized with the help of `optimized_mir_of_crate`, which is the case
+/// for the functions that the MIR inliner runs on.
 ///
 /// All other bodies are optimized on their own by `optimized_mir`. That never asks for the MIR
 /// of a function that is optimized with the crate, so their MIR can be asked for at any time.
@@ -43,16 +50,16 @@ pub(crate) fn is_optimized_with_crate(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bo
     is_candidate && inline::Inline::should_run_pass_for_body(tcx, def_id.to_def_id())
 }
 
-/// The optimized MIR of the functions of the crate, while `optimized_mir_of_crate` computes it.
+/// The MIR of the functions of the crate, while `optimized_mir_of_crate` computes it.
 pub(crate) struct CrateBodies<'tcx> {
     tcx: TyCtxt<'tcx>,
-    /// The functions that are optimized.
-    optimized: RefCell<LocalDefIdMap<&'tcx Body<'tcx>>>,
-    /// The functions that are being optimized and the optimized ones that are in a call cycle
-    /// with one of them, in the order in which they were started.
+    /// The functions that the inliner has run on.
+    bodies: RefCell<LocalDefIdMap<BodyOptimizedWithCrate<'tcx>>>,
+    /// The functions that the inliner is running on and the ones it has run on that are in a
+    /// call cycle with one of them, in the order in which they were started.
     open: RefCell<FxIndexSet<LocalDefId>>,
-    /// For each function that is being optimized, innermost last: the index in `open` of the
-    /// first function that it is in a call cycle with, as far as known. That is the function
+    /// For each function that the inliner is running on, innermost last: the index in `open` of
+    /// the first function that it is in a call cycle with, as far as known. That is the function
     /// itself unless it reaches one that was started before it.
     lowlinks: RefCell<Vec<usize>>,
     /// The functions for which `is_cross_crate_inlinable` is known.
@@ -61,16 +68,24 @@ pub(crate) struct CrateBodies<'tcx> {
 
 impl<'tcx> CrateBodies<'tcx> {
     /// Returns the optimized MIR of `def_id`, unless it is in a call cycle with the function
-    /// that is being optimized.
+    /// that the inliner is running on.
     pub(crate) fn try_optimized_mir(&self, def_id: LocalDefId) -> Option<&'tcx Body<'tcx>> {
-        self.optimize(def_id);
+        self.optimize_through_inlining(def_id);
 
         if let Some(index) = self.open.borrow().get_index_of(&def_id) {
             self.reach(index);
-            None
-        } else {
-            Some(self.optimized.borrow()[&def_id])
+            return None;
         }
+
+        let body = self.bodies.borrow()[&def_id];
+        Some(match body {
+            BodyOptimizedWithCrate::Optimized(body) => body,
+            BodyOptimizedWithCrate::Inlined(body) => {
+                let body = optimized_mir_after_inlining(self.tcx, body);
+                self.bodies.borrow_mut().insert(def_id, BodyOptimizedWithCrate::Optimized(body));
+                body
+            }
+        })
     }
 
     /// Like the `cross_crate_inlinable` query, which may ask for the `optimized_mir` of `def_id`.
@@ -93,22 +108,29 @@ impl<'tcx> CrateBodies<'tcx> {
         inlinable
     }
 
-    /// Optimizes `def_id`, unless that has been started already.
-    fn optimize(&self, def_id: LocalDefId) {
-        if self.optimized.borrow().contains_key(&def_id) || self.open.borrow().contains(&def_id) {
+    /// Runs the optimization passes up to and including the inliner on `def_id`, unless that
+    /// has been started already.
+    fn optimize_through_inlining(&self, def_id: LocalDefId) {
+        if self.bodies.borrow().contains_key(&def_id) || self.open.borrow().contains(&def_id) {
             return;
         }
 
         let (index, _) = self.open.borrow_mut().insert_full(def_id);
         self.lowlinks.borrow_mut().push(index);
 
-        let body = inner_optimized_mir(self.tcx, def_id, Some(self));
-        self.optimized.borrow_mut().insert(def_id, self.tcx.arena.alloc(body));
+        let body = match mir_before_optimizations(self.tcx, def_id) {
+            Ok(mut body) => {
+                run_optimization_passes_through_inlining(self.tcx, &mut body, Some(self));
+                BodyOptimizedWithCrate::Inlined(self.tcx.alloc_steal_mir(body))
+            }
+            Err(body) => BodyOptimizedWithCrate::Optimized(self.tcx.arena.alloc(body)),
+        };
+        self.bodies.borrow_mut().insert(def_id, body);
 
         let lowlink = self.lowlinks.borrow_mut().pop().unwrap();
         if lowlink == index {
-            // Neither `def_id` nor the functions started after it reach a function that is
-            // still being optimized, so their call cycles are complete.
+            // Neither `def_id` nor the functions started after it reach a function that the
+            // inliner is still running on, so their call cycles are complete.
             self.open.borrow_mut().truncate(index);
         } else {
             // `def_id` is in a call cycle with a function that was started before it. The
@@ -117,7 +139,8 @@ impl<'tcx> CrateBodies<'tcx> {
         }
     }
 
-    /// Records that the function being optimized reaches the function at `index` in `open`.
+    /// Records that the function that the inliner is running on reaches the function at `index`
+    /// in `open`.
     fn reach(&self, index: usize) {
         let mut lowlinks = self.lowlinks.borrow_mut();
         let lowlink = lowlinks.last_mut().unwrap();
@@ -128,10 +151,10 @@ impl<'tcx> CrateBodies<'tcx> {
 pub(crate) fn optimized_mir_of_crate<'tcx>(
     tcx: TyCtxt<'tcx>,
     (): (),
-) -> LocalDefIdMap<&'tcx Body<'tcx>> {
+) -> LocalDefIdMap<BodyOptimizedWithCrate<'tcx>> {
     let bodies = CrateBodies {
         tcx,
-        optimized: Default::default(),
+        bodies: Default::default(),
         open: Default::default(),
         lowlinks: Default::default(),
         cross_crate_inlinable: Default::default(),
@@ -139,9 +162,9 @@ pub(crate) fn optimized_mir_of_crate<'tcx>(
 
     for &def_id in tcx.mir_keys(()) {
         if is_optimized_with_crate(tcx, def_id) {
-            bodies.optimize(def_id);
+            bodies.optimize_through_inlining(def_id);
         }
     }
 
-    bodies.optimized.into_inner()
+    bodies.bodies.into_inner()
 }

@@ -37,8 +37,8 @@ struct CallSite<'tcx> {
     source_info: SourceInfo,
 }
 
-/// Only runs on the bodies that are optimized by `optimized_mir_of_crate`, which provides the
-/// optimized MIR of the callees from this crate.
+/// Only runs in the `optimized_mir_of_crate` query, which provides the optimized MIR of the
+/// callees from this crate.
 pub(crate) struct Inline<'a, 'tcx>(pub(crate) Option<&'a CrateBodies<'tcx>>);
 
 impl Inline<'_, '_> {

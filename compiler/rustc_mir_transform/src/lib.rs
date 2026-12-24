@@ -22,9 +22,9 @@ use rustc_hir::def::{CtorKind, DefKind};
 use rustc_hir::def_id::LocalDefId;
 use rustc_index::IndexVec;
 use rustc_middle::mir::{
-    AnalysisPhase, Body, CallSource, ClearCrossCrate, ConstOperand, ConstQualifs, LocalDecl,
-    MirPhase, Operand, Place, ProjectionElem, Promoted, RuntimePhase, Rvalue, START_BLOCK,
-    SourceInfo, Statement, StatementKind, TerminatorKind, WithRetag,
+    AnalysisPhase, Body, BodyOptimizedWithCrate, CallSource, ClearCrossCrate, ConstOperand,
+    ConstQualifs, LocalDecl, MirPhase, Operand, Place, ProjectionElem, Promoted, RuntimePhase,
+    Rvalue, START_BLOCK, SourceInfo, Statement, StatementKind, TerminatorKind, WithRetag,
 };
 use rustc_middle::query;
 use rustc_middle::ty::{self, TyCtxt, TypeVisitableExt, TypingEnv};
@@ -721,18 +721,20 @@ fn run_runtime_cleanup_passes<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
     }
 }
 
-/// Without `crate_bodies`, the `Inline` pass does nothing.
-pub(crate) fn run_optimization_passes<'tcx>(
+/// The main optimizations that we do on MIR, without inlining callees from this crate.
+pub(crate) fn run_optimization_passes<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
+    run_optimization_passes_through_inlining(tcx, body, None);
+    run_optimization_passes_after_inlining(tcx, body);
+}
+
+/// The optimization passes up to and including the MIR inliner, which is the only one that asks
+/// for the MIR of other functions. Without `crate_bodies`, the `Inline` pass does nothing.
+pub(crate) fn run_optimization_passes_through_inlining<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &mut Body<'tcx>,
     crate_bodies: Option<&CrateBodies<'tcx>>,
 ) {
-    fn o1<T>(x: T) -> WithMinOptLevel<T> {
-        WithMinOptLevel(1, x)
-    }
-
-    // The main optimizations that we do on MIR.
-    pm::run_passes(
+    pm::run_passes_before_phase_change(
         tcx,
         body,
         &[
@@ -752,6 +754,24 @@ pub(crate) fn run_optimization_passes<'tcx>(
             &inline::ForceInline,
             // Perform inlining, which may add a lot of code.
             &inline::Inline(crate_bodies),
+        ],
+        MirPhase::Runtime(RuntimePhase::Optimized),
+    );
+}
+
+/// The optimization passes after the MIR inliner.
+pub(crate) fn run_optimization_passes_after_inlining<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &mut Body<'tcx>,
+) {
+    fn o1<T>(x: T) -> WithMinOptLevel<T> {
+        WithMinOptLevel(1, x)
+    }
+
+    pm::run_passes(
+        tcx,
+        body,
+        &[
             // Inlining may have introduced a lot of redundant code and a large move pattern.
             // Now, we need to shrink the generated MIR.
             // Code from other crates may have storage markers, so this needs to happen after
@@ -828,17 +848,42 @@ fn optimized_mir(tcx: TyCtxt<'_>, did: LocalDefId) -> &Body<'_> {
     }
 
     if is_optimized_with_crate(tcx, did) {
-        tcx.optimized_mir_of_crate(())[&did]
+        match tcx.optimized_mir_of_crate(())[&did] {
+            BodyOptimizedWithCrate::Optimized(body) => body,
+            BodyOptimizedWithCrate::Inlined(body) => optimized_mir_after_inlining(tcx, body),
+        }
     } else {
-        tcx.arena.alloc(inner_optimized_mir(tcx, did, None))
+        tcx.arena.alloc(inner_optimized_mir(tcx, did))
     }
 }
 
-fn inner_optimized_mir<'tcx>(
+/// Runs the optimization passes after the MIR inliner on the MIR of a function that is optimized
+/// with the crate.
+pub(crate) fn optimized_mir_after_inlining<'tcx>(
     tcx: TyCtxt<'tcx>,
+    body: &'tcx Steal<Body<'tcx>>,
+) -> &'tcx Body<'tcx> {
+    let mut body = body.steal();
+    run_optimization_passes_after_inlining(tcx, &mut body);
+    tcx.arena.alloc(body)
+}
+
+fn inner_optimized_mir(tcx: TyCtxt<'_>, did: LocalDefId) -> Body<'_> {
+    match mir_before_optimizations(tcx, did) {
+        Ok(mut body) => {
+            run_optimization_passes(tcx, &mut body);
+            body
+        }
+        Err(body) => body,
+    }
+}
+
+/// Returns the MIR of `did` that the optimization passes run on, or `Err` with its MIR if there
+/// is nothing to optimize.
+pub(crate) fn mir_before_optimizations(
+    tcx: TyCtxt<'_>,
     did: LocalDefId,
-    crate_bodies: Option<&CrateBodies<'tcx>>,
-) -> Body<'tcx> {
+) -> Result<Body<'_>, Body<'_>> {
     match tcx.hir_body_const_context(did) {
         // Run the `mir_for_ctfe` query, which depends on `mir_drops_elaborated_and_const_checked`
         // which we are going to steal below. Thus we need to run `mir_for_ctfe` first, so it
@@ -852,7 +897,7 @@ fn inner_optimized_mir<'tcx>(
     let mut body = remap_mir_for_const_eval_select(tcx, body, hir::Constness::NotConst);
 
     if body.tainted_by_errors.is_some() {
-        return body;
+        return Err(body);
     }
 
     // Before doing anything, remember which items are being mentioned so that the set of items
@@ -866,12 +911,10 @@ fn inner_optimized_mir<'tcx>(
     if let TerminatorKind::Unreachable = body.basic_blocks[START_BLOCK].terminator.kind
         && body.basic_blocks[START_BLOCK].statements.is_empty()
     {
-        return body;
+        return Err(body);
     }
 
-    run_optimization_passes(tcx, &mut body, crate_bodies);
-
-    body
+    Ok(body)
 }
 
 /// Fetch all the promoteds of an item and prepare their MIR bodies to be ready for

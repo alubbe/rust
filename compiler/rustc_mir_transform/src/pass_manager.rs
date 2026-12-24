@@ -240,7 +240,7 @@ pub(super) fn run_passes_no_validate<'tcx>(
     passes: &[&dyn MirPass<'tcx>],
     phase_change: Option<MirPhase>,
 ) {
-    run_passes_inner(tcx, body, passes, phase_change, false);
+    run_passes_inner(tcx, body, passes, phase_change, true, false);
 }
 
 /// The optional `phase_change` is applied after executing all the passes, if present
@@ -250,7 +250,18 @@ pub(super) fn run_passes<'tcx>(
     passes: &[&dyn MirPass<'tcx>],
     phase_change: Option<MirPhase>,
 ) {
-    run_passes_inner(tcx, body, passes, phase_change, true);
+    run_passes_inner(tcx, body, passes, phase_change, true, true);
+}
+
+/// Run the first of the passes that lead to `next_phase`. The phase is changed by `run_passes`,
+/// after executing the remaining ones.
+pub(super) fn run_passes_before_phase_change<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &mut Body<'tcx>,
+    passes: &[&dyn MirPass<'tcx>],
+    next_phase: MirPhase,
+) {
+    run_passes_inner(tcx, body, passes, Some(next_phase), false, true);
 }
 
 pub(super) fn should_run_pass<'tcx, P>(pass: &P, ctx: &PassCtx<'_>) -> bool
@@ -288,7 +299,8 @@ fn run_passes_inner<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &mut Body<'tcx>,
     passes: &[&dyn MirPass<'tcx>],
-    phase_change: Option<MirPhase>,
+    next_phase: Option<MirPhase>,
+    change_phase: bool,
     validate_each: bool,
 ) {
     let overridden_passes = &tcx.sess.opts.unstable_opts.mir_enable_passes;
@@ -341,7 +353,7 @@ fn run_passes_inner<'tcx>(
             };
 
             if body.phase == MirPhase::Runtime(RuntimePhase::PostCleanup)
-                && phase_change == Some(MirPhase::Runtime(RuntimePhase::Optimized))
+                && next_phase == Some(MirPhase::Runtime(RuntimePhase::Optimized))
                 && let Some(limit) = &tcx.sess.opts.unstable_opts.mir_opt_bisect_limit
                 && matches!(pass.policy(&ctx), PassPolicy::Optional { .. })
                 && limited_by_opt_bisect(
@@ -390,7 +402,7 @@ fn run_passes_inner<'tcx>(
         }
     }
 
-    if let Some(new_phase) = phase_change {
+    if change_phase && let Some(new_phase) = next_phase {
         if body.phase >= new_phase {
             panic!("Invalid MIR phase transition from {:?} to {:?}", body.phase, new_phase);
         }

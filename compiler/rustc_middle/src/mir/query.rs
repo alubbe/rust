@@ -3,6 +3,7 @@
 use std::fmt::{self, Debug};
 
 use rustc_abi::{FieldIdx, PackCoroutineLayout, VariantIdx};
+use rustc_data_structures::steal::Steal;
 use rustc_errors::ErrorGuaranteed;
 use rustc_index::IndexVec;
 use rustc_index::bit_set::BitMatrix;
@@ -10,7 +11,7 @@ use rustc_macros::{StableHash, TyDecodable, TyEncodable, TypeFoldable, TypeVisit
 use rustc_span::def_id::DefId;
 use rustc_span::{Span, Symbol};
 
-use super::{ConstValue, SourceInfo};
+use super::{Body, ConstValue, SourceInfo};
 use crate::ty::{self, CoroutineArgsExt, Ty};
 
 rustc_index::newtype_index! {
@@ -85,6 +86,17 @@ impl Debug for CoroutineLayout<'_> {
             .field("storage_conflicts", &self.storage_conflicts)
             .finish()
     }
+}
+
+/// The MIR of a function in the result of the `optimized_mir_of_crate` query.
+#[derive(Copy, Clone, Debug)]
+pub enum BodyOptimizedWithCrate<'tcx> {
+    /// The MIR that `optimized_mir` returns, as the MIR inliner asked for it while it ran on
+    /// another function.
+    Optimized(&'tcx Body<'tcx>),
+    /// The MIR after the `Inline` pass. `optimized_mir` steals it to run the remaining
+    /// optimization passes.
+    Inlined(&'tcx Steal<Body<'tcx>>),
 }
 
 /// The result of the `mir_const_qualif` query.

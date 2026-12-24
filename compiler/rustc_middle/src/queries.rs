@@ -739,9 +739,9 @@ rustc_queries! {
         separate_provide_extern
     }
 
-    /// The optimized MIR of all functions of this crate that the MIR inliner runs on, which are
-    /// optimized together. Use `optimized_mir` to get the MIR of one of them.
-    query optimized_mir_of_crate(_: ()) -> &'tcx LocalDefIdMap<&'tcx mir::Body<'tcx>> {
+    /// The MIR of all functions of this crate that the MIR inliner runs on, which are optimized
+    /// together up to and including that pass. Use `optimized_mir` to get the MIR of one of them.
+    query optimized_mir_of_crate(_: ()) -> &'tcx LocalDefIdMap<mir::BodyOptimizedWithCrate<'tcx>> {
         arena_cache
         desc { "optimizing MIR for the crate" }
         // Every body is hashed as the result of `optimized_mir` already.
