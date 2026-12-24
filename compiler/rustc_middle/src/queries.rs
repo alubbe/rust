@@ -68,7 +68,9 @@ use rustc_data_structures::unord::{UnordMap, UnordSet};
 use rustc_errors::{ErrorGuaranteed, catch_fatal_errors};
 use rustc_hir as hir;
 use rustc_hir::def::DefKind;
-use rustc_hir::def_id::{CrateNum, DefId, DefIdMap, LocalDefId, LocalDefIdSet, LocalModId};
+use rustc_hir::def_id::{
+    CrateNum, DefId, DefIdMap, LocalDefId, LocalDefIdMap, LocalDefIdSet, LocalModId,
+};
 use rustc_hir::{ItemLocalId, PreciseCapturingArgKind};
 use rustc_index::{IndexSlice, IndexVec};
 use rustc_lint_defs::{LintId, StableLintExpectationId};
@@ -737,6 +739,15 @@ rustc_queries! {
         separate_provide_extern
     }
 
+    /// The optimized MIR of all functions of this crate that the MIR inliner runs on, which are
+    /// optimized together. Use `optimized_mir` to get the MIR of one of them.
+    query optimized_mir_of_crate(_: ()) -> &'tcx LocalDefIdMap<&'tcx mir::Body<'tcx>> {
+        arena_cache
+        desc { "optimizing MIR for the crate" }
+        // Every body is hashed as the result of `optimized_mir` already.
+        no_hash
+    }
+
     /// Returns `true` if this def is a function-like thing that is eligible for
     /// coverage instrumentation under `-Cinstrument-coverage`.
     ///
@@ -1312,24 +1323,6 @@ rustc_queries! {
         desc {
             "checking whether impl `{}` follows the orphan rules",
             tcx.def_path_str(key),
-        }
-    }
-
-    /// Return the set of (transitive) callees that may result in a recursive call to `key`,
-    /// if we were able to walk all callees.
-    query mir_callgraph_cyclic(key: LocalDefId) -> Option<&'tcx UnordSet<LocalDefId>> {
-        desc {
-            "computing (transitive) callees of `{}` that may recurse",
-            tcx.def_path_str(key),
-        }
-        cache_on_disk
-    }
-
-    /// Obtain all the calls into other local functions
-    query mir_inliner_callees(key: ty::InstanceKind<'tcx>) -> &'tcx [(DefId, GenericArgs<'tcx>)] {
-        desc {
-            "computing all local function calls in `{}`",
-            tcx.def_path_str(key.def_id()),
         }
     }
 

@@ -37,6 +37,7 @@ mod pass_manager;
 
 use std::sync::LazyLock;
 
+use optimized_mir_of_crate::{CrateBodies, is_optimized_with_crate};
 use pass_manager::{self as pm, Lint, MirLint, MirPass, PassCtx, PassPolicy, WithMinOptLevel};
 
 mod body_is_nounwind;
@@ -51,6 +52,7 @@ mod ffi_unwind_calls;
 mod lint;
 mod lint_tail_expr_drop_order;
 mod liveness;
+mod optimized_mir_of_crate;
 mod patch;
 mod shim;
 mod ssa;
@@ -156,9 +158,7 @@ declare_passes! {
     mod elaborate_drops : ElaborateDrops;
     mod function_item_references : FunctionItemReferences;
     mod gvn : GVN;
-    // Made public so that `mir_drops_elaborated_and_const_checked` can be overridden
-    // by custom rustc drivers, running all the steps by themselves. See #114628.
-    pub mod inline : Inline, ForceInline;
+    mod inline : Inline, ForceInline;
     mod impossible_clauses : ImpossibleClauses;
     mod instsimplify : InstSimplify { BeforeInline, AfterSimplifyCfg };
     mod jump_threading : JumpThreading;
@@ -234,10 +234,9 @@ pub fn provide(providers: &mut Providers) {
         mir_for_ctfe,
         mir_coroutine_witnesses: coroutine::mir_coroutine_witnesses,
         optimized_mir,
+        optimized_mir_of_crate: optimized_mir_of_crate::optimized_mir_of_crate,
         check_liveness: liveness::check_liveness,
         is_mir_available,
-        mir_callgraph_cyclic: inline::cycle::mir_callgraph_cyclic,
-        mir_inliner_callees: inline::cycle::mir_inliner_callees,
         promoted_mir,
         deduced_param_attrs: deduce_param_attrs::deduced_param_attrs,
         coroutine_by_move_body_def_id: coroutine::coroutine_by_move_body_def_id,
@@ -590,16 +589,6 @@ fn mir_drops_elaborated_and_const_checked(tcx: TyCtxt<'_>, def: LocalDefId) -> &
         None
     };
 
-    let is_fn_like = tcx.def_kind(def).is_fn_like();
-    if is_fn_like {
-        // Do not compute the mir call graph without said call graph actually being used.
-        if pm::should_run_pass(&inline::Inline, &pm::PassCtx::for_body(tcx, def.to_def_id()))
-            || inline::ForceInline::should_run_pass_for_callee(tcx, def.to_def_id())
-        {
-            tcx.ensure_done().mir_inliner_callees(ty::InstanceKind::Item(def.to_def_id()));
-        }
-    }
-
     tcx.ensure_done().check_liveness(def);
 
     let (body, _) = tcx.mir_promoted(def);
@@ -732,7 +721,12 @@ fn run_runtime_cleanup_passes<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
     }
 }
 
-pub(crate) fn run_optimization_passes<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
+/// Without `crate_bodies`, the `Inline` pass does nothing.
+pub(crate) fn run_optimization_passes<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &mut Body<'tcx>,
+    crate_bodies: Option<&CrateBodies<'tcx>>,
+) {
     fn o1<T>(x: T) -> WithMinOptLevel<T> {
         WithMinOptLevel(1, x)
     }
@@ -757,7 +751,7 @@ pub(crate) fn run_optimization_passes<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'
             // Perform inlining of `#[rustc_force_inline]`-annotated callees.
             &inline::ForceInline,
             // Perform inlining, which may add a lot of code.
-            &inline::Inline,
+            &inline::Inline(crate_bodies),
             // Inlining may have introduced a lot of redundant code and a large move pattern.
             // Now, we need to shrink the generated MIR.
             // Code from other crates may have storage markers, so this needs to happen after
@@ -833,10 +827,18 @@ fn optimized_mir(tcx: TyCtxt<'_>, did: LocalDefId) -> &Body<'_> {
         return tcx.mir_for_ctfe(did);
     }
 
-    tcx.arena.alloc(inner_optimized_mir(tcx, did))
+    if is_optimized_with_crate(tcx, did) {
+        tcx.optimized_mir_of_crate(())[&did]
+    } else {
+        tcx.arena.alloc(inner_optimized_mir(tcx, did, None))
+    }
 }
 
-fn inner_optimized_mir(tcx: TyCtxt<'_>, did: LocalDefId) -> Body<'_> {
+fn inner_optimized_mir<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    did: LocalDefId,
+    crate_bodies: Option<&CrateBodies<'tcx>>,
+) -> Body<'tcx> {
     match tcx.hir_body_const_context(did) {
         // Run the `mir_for_ctfe` query, which depends on `mir_drops_elaborated_and_const_checked`
         // which we are going to steal below. Thus we need to run `mir_for_ctfe` first, so it
@@ -867,7 +869,7 @@ fn inner_optimized_mir(tcx: TyCtxt<'_>, did: LocalDefId) -> Body<'_> {
         return body;
     }
 
-    run_optimization_passes(tcx, &mut body);
+    run_optimization_passes(tcx, &mut body, crate_bodies);
 
     body
 }

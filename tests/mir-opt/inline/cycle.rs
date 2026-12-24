@@ -13,11 +13,14 @@ fn f(g: impl Fn()) {
 #[inline(always)]
 fn g() {
     // CHECK-LABEL: fn g(
-    // CHECK-NOT: inlined
+    // CHECK-NOT: (inlined main)
     f(main);
 }
 
 // EMIT_MIR cycle.main.Inline.diff
 fn main() {
+    // `f` is not part of the call cycle of `g` and `main`.
+    // CHECK-LABEL: fn main(
+    // CHECK: (inlined f::<fn() {g}>)
     f(g);
 }

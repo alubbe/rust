@@ -10,11 +10,7 @@ note: ...which requires computing layout of `<Identity as Apply>::Output<Thing<I
 LL |     type Output<T>;
    |     ^^^^^^^^^^^^^^
    = note: ...which again requires computing layout of `Thing<Identity>`, completing the cycle
-note: cycle used when optimizing MIR for `main`
-  --> $DIR/uninitialized-gat-projection-cycle-issue-153205.rs:25:1
-   |
-LL | fn main() {
-   | ^^^^^^^^^
+   = note: cycle used when optimizing MIR for the crate
    = note: for more information, see <https://rustc-dev-guide.rust-lang.org/overview.html#queries> and <https://rustc-dev-guide.rust-lang.org/query.html>
 
 error: aborting due to 1 previous error

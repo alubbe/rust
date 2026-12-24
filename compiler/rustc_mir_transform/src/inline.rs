@@ -4,7 +4,6 @@ use std::ops::{Range, RangeFrom};
 use std::{debug_assert_matches, iter};
 
 use rustc_abi::{ExternAbi, FieldIdx};
-use rustc_attr_ir::lang_items::LangItem;
 use rustc_attr_ir::{InlineAttr, OptimizeAttr};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
@@ -22,11 +21,10 @@ use rustc_span::{Spanned, bug};
 use tracing::{debug, instrument, trace, trace_span};
 
 use crate::cost_checker::{CostChecker, is_call_like};
+use crate::optimized_mir_of_crate::{CrateBodies, is_optimized_with_crate};
 use crate::simplify::{UsedInStmtLocals, simplify_cfg};
 use crate::validate::validate_types;
-use crate::{PassPolicy, check_inline, util};
-
-pub(crate) mod cycle;
+use crate::{PassPolicy, check_inline, pass_manager as pm, util};
 
 const HISTORY_DEPTH_LIMIT: usize = 20;
 const TOP_DOWN_DEPTH_LIMIT: usize = 5;
@@ -39,11 +37,18 @@ struct CallSite<'tcx> {
     source_info: SourceInfo,
 }
 
-// Made public so that `mir_drops_elaborated_and_const_checked` can be overridden
-// by custom rustc drivers, running all the steps by themselves. See #114628.
-pub struct Inline;
+/// Only runs on the bodies that are optimized by `optimized_mir_of_crate`, which provides the
+/// optimized MIR of the callees from this crate.
+pub(crate) struct Inline<'a, 'tcx>(pub(crate) Option<&'a CrateBodies<'tcx>>);
 
-impl<'tcx> crate::MirPass<'tcx> for Inline {
+impl Inline<'_, '_> {
+    /// Whether this pass is enabled for the body of `def_id`.
+    pub(crate) fn should_run_pass_for_body(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+        pm::should_run_pass(&Inline(None), &pm::PassCtx::for_body(tcx, def_id))
+    }
+}
+
+impl<'tcx> crate::MirPass<'tcx> for Inline<'_, 'tcx> {
     fn policy(&self, ctx: &crate::PassCtx<'_>) -> PassPolicy {
         match ctx.opts.unstable_opts.inline_mir {
             Some(enabled) => PassPolicy::optional(enabled),
@@ -63,19 +68,21 @@ impl<'tcx> crate::MirPass<'tcx> for Inline {
     }
 
     fn run_pass(&self, tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
+        let Some(crate_bodies) = self.0 else { return };
+
         let span = trace_span!("inline", body = %tcx.def_path_str(body.source.def_id()));
         let _guard = span.enter();
-        if inline::<NormalInliner<'tcx>>(tcx, body) {
+        if inline(NormalInliner::new(tcx, body, crate_bodies), body) {
             debug!("running simplify cfg on {:?}", body.source);
             simplify_cfg(tcx, body);
         }
     }
 }
 
-pub struct ForceInline;
+pub(crate) struct ForceInline;
 
 impl ForceInline {
-    pub fn should_run_pass_for_callee<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> bool {
+    pub(crate) fn should_run_pass_for_callee<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> bool {
         matches!(tcx.codegen_fn_attrs(def_id).inline, InlineAttr::Force { .. })
     }
 }
@@ -89,7 +96,7 @@ impl<'tcx> crate::MirPass<'tcx> for ForceInline {
     fn run_pass(&self, tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
         let span = trace_span!("force_inline", body = %tcx.def_path_str(body.source.def_id()));
         let _guard = span.enter();
-        if inline::<ForceInliner<'tcx>>(tcx, body) {
+        if inline(ForceInliner::new(tcx, body), body) {
             debug!("running simplify cfg on {:?}", body.source);
             simplify_cfg(tcx, body);
         }
@@ -97,8 +104,6 @@ impl<'tcx> crate::MirPass<'tcx> for ForceInline {
 }
 
 trait Inliner<'tcx> {
-    fn new(tcx: TyCtxt<'tcx>, def_id: DefId, body: &Body<'tcx>) -> Self;
-
     fn tcx(&self) -> TyCtxt<'tcx>;
     fn typing_env(&self) -> ty::TypingEnv<'tcx>;
     fn history(&self) -> &[DefId];
@@ -115,7 +120,11 @@ trait Inliner<'tcx> {
         callee_attrs: &CodegenFnAttrs,
     ) -> Result<(), &'static str>;
 
-    fn check_caller_mir_body(&self, body: &Body<'tcx>) -> bool;
+    /// The result of the `cross_crate_inlinable` query for the callee.
+    fn is_cross_crate_inlinable(&self, callee_def_id: DefId) -> bool;
+
+    /// Returns the MIR of the callee, unless it is in a call cycle with the caller.
+    fn callee_mir(&self, callee: InstanceKind<'tcx>) -> Result<&'tcx Body<'tcx>, &'static str>;
 
     /// Returns inlining decision that is based on the examination of callee MIR body.
     /// Assumes that codegen attributes have been checked for compatibility already.
@@ -153,11 +162,19 @@ struct ForceInliner<'tcx> {
     changed: bool,
 }
 
-impl<'tcx> Inliner<'tcx> for ForceInliner<'tcx> {
-    fn new(tcx: TyCtxt<'tcx>, def_id: DefId, body: &Body<'tcx>) -> Self {
-        Self { tcx, typing_env: body.typing_env(tcx), def_id, history: Vec::new(), changed: false }
+impl<'tcx> ForceInliner<'tcx> {
+    fn new(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Self {
+        Self {
+            tcx,
+            typing_env: body.typing_env(tcx),
+            def_id: body.source.def_id(),
+            history: Vec::new(),
+            changed: false,
+        }
     }
+}
 
+impl<'tcx> Inliner<'tcx> for ForceInliner<'tcx> {
     fn tcx(&self) -> TyCtxt<'tcx> {
         self.tcx
     }
@@ -190,8 +207,13 @@ impl<'tcx> Inliner<'tcx> for ForceInliner<'tcx> {
         Ok(())
     }
 
-    fn check_caller_mir_body(&self, _: &Body<'tcx>) -> bool {
-        true
+    fn is_cross_crate_inlinable(&self, callee_def_id: DefId) -> bool {
+        self.tcx.cross_crate_inlinable(callee_def_id)
+    }
+
+    fn callee_mir(&self, callee: InstanceKind<'tcx>) -> Result<&'tcx Body<'tcx>, &'static str> {
+        // `#[rustc_force_inline]` functions are optimized on their own.
+        try_instance_mir(self.tcx, callee)
     }
 
     #[instrument(level = "debug", skip(self, callee_body))]
@@ -260,11 +282,13 @@ impl<'tcx> Inliner<'tcx> for ForceInliner<'tcx> {
     }
 }
 
-struct NormalInliner<'tcx> {
+struct NormalInliner<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     typing_env: ty::TypingEnv<'tcx>,
     /// `DefId` of caller.
     def_id: DefId,
+    /// The functions that are optimized together with the caller.
+    crate_bodies: &'a CrateBodies<'tcx>,
     /// Stack of inlined instances.
     /// We only check the `DefId` and not the args because we want to
     /// avoid inlining cases of polymorphic recursion.
@@ -282,14 +306,9 @@ struct NormalInliner<'tcx> {
     caller_is_inline_forwarder: bool,
 }
 
-impl<'tcx> NormalInliner<'tcx> {
-    fn past_depth_limit(&self) -> bool {
-        self.history.len() > HISTORY_DEPTH_LIMIT || self.top_down_counter > TOP_DOWN_DEPTH_LIMIT
-    }
-}
-
-impl<'tcx> Inliner<'tcx> for NormalInliner<'tcx> {
-    fn new(tcx: TyCtxt<'tcx>, def_id: DefId, body: &Body<'tcx>) -> Self {
+impl<'a, 'tcx> NormalInliner<'a, 'tcx> {
+    fn new(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, crate_bodies: &'a CrateBodies<'tcx>) -> Self {
+        let def_id = body.source.def_id();
         let typing_env = body.typing_env(tcx);
         let codegen_fn_attrs = tcx.codegen_fn_attrs(def_id);
 
@@ -297,6 +316,7 @@ impl<'tcx> Inliner<'tcx> for NormalInliner<'tcx> {
             tcx,
             typing_env,
             def_id,
+            crate_bodies,
             history: Vec::new(),
             top_down_counter: 0,
             changed: false,
@@ -307,6 +327,12 @@ impl<'tcx> Inliner<'tcx> for NormalInliner<'tcx> {
         }
     }
 
+    fn past_depth_limit(&self) -> bool {
+        self.history.len() > HISTORY_DEPTH_LIMIT || self.top_down_counter > TOP_DOWN_DEPTH_LIMIT
+    }
+}
+
+impl<'tcx> Inliner<'tcx> for NormalInliner<'_, 'tcx> {
     fn tcx(&self) -> TyCtxt<'tcx> {
         self.tcx
     }
@@ -342,11 +368,28 @@ impl<'tcx> Inliner<'tcx> for NormalInliner<'tcx> {
         }
     }
 
-    fn check_caller_mir_body(&self, body: &Body<'tcx>) -> bool {
-        // Avoid inlining into coroutines, since their `optimized_mir` is used for layout computation,
-        // which can create a cycle, even when no attempt is made to inline the function in the other
-        // direction.
-        body.coroutine.is_none()
+    fn is_cross_crate_inlinable(&self, callee_def_id: DefId) -> bool {
+        if let Some(def_id) = callee_def_id.as_local()
+            && is_optimized_with_crate(self.tcx, def_id)
+        {
+            // The query may ask for the `optimized_mir` of the callee, which is a query cycle.
+            self.crate_bodies.is_cross_crate_inlinable(def_id)
+        } else {
+            self.tcx.cross_crate_inlinable(callee_def_id)
+        }
+    }
+
+    fn callee_mir(&self, callee: InstanceKind<'tcx>) -> Result<&'tcx Body<'tcx>, &'static str> {
+        if let InstanceKind::Item(def_id) = callee
+            && let Some(def_id) = def_id.as_local()
+            && is_optimized_with_crate(self.tcx, def_id)
+        {
+            self.crate_bodies
+                .try_optimized_mir(def_id)
+                .ok_or("caller might be reachable from callee")
+        } else {
+            try_instance_mir(self.tcx, callee)
+        }
     }
 
     #[instrument(level = "debug", skip(self, callee_body))]
@@ -368,7 +411,7 @@ impl<'tcx> Inliner<'tcx> for NormalInliner<'tcx> {
 
         let mut threshold = if self.caller_is_inline_forwarder || self.past_depth_limit() {
             tcx.sess.opts.unstable_opts.inline_mir_forwarder_threshold.unwrap_or(30)
-        } else if tcx.cross_crate_inlinable(callsite.callee.def_id()) {
+        } else if self.is_cross_crate_inlinable(callsite.callee.def_id()) {
             tcx.sess.opts.unstable_opts.inline_mir_hint_threshold.unwrap_or(100)
         } else {
             tcx.sess.opts.unstable_opts.inline_mir_threshold.unwrap_or(50)
@@ -477,16 +520,9 @@ impl<'tcx> Inliner<'tcx> for NormalInliner<'tcx> {
     fn on_inline_failure(&self, _: &CallSite<'tcx>, _: &'static str) {}
 }
 
-fn inline<'tcx, T: Inliner<'tcx>>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) -> bool {
-    let def_id = body.source.def_id();
-
+fn inline<'tcx, T: Inliner<'tcx>>(mut inliner: T, body: &mut Body<'tcx>) -> bool {
     // Only do inlining into fn bodies.
-    if !tcx.hir_body_owner_kind(def_id).is_fn_or_closure() {
-        return false;
-    }
-
-    let mut inliner = T::new(tcx, def_id, body);
-    if !inliner.check_caller_mir_body(body) {
+    if !inliner.tcx().hir_body_owner_kind(inliner.caller_def_id()).is_fn_or_closure() {
         return false;
     }
 
@@ -631,7 +667,7 @@ fn try_inlining<'tcx, I: Inliner<'tcx>>(
         }
     }
 
-    let callee_body = try_instance_mir(tcx, callsite.callee.def)?;
+    let callee_body = inliner.callee_mir(callsite.callee.def)?;
     check_inline::is_inline_valid_on_body(tcx, callee_body)?;
     inliner.check_callee_mir_body(callsite, callee_body, callee_attrs)?;
 
@@ -720,9 +756,8 @@ fn check_mir_is_available<'tcx, I: Inliner<'tcx>>(
 
     match callee.def {
         InstanceKind::Item(_) => {
-            // If there is no MIR available (either because it was not in metadata or
-            // because it has no MIR because it's an extern function), then the inliner
-            // won't cause cycles on this.
+            // There is no MIR available if it was not in metadata or if this is an extern
+            // function.
             if !inliner.tcx().is_mir_available(callee_def_id) {
                 debug!("item MIR unavailable");
                 return Err("implementation limitation -- MIR unavailable");
@@ -761,10 +796,7 @@ fn check_mir_is_available<'tcx, I: Inliner<'tcx>>(
             };
         }
 
-        // This cannot result in an immediate cycle since the callee MIR is a shim, which does
-        // not get any optimizations run on it. Any subsequent inlining may cause cycles, but we
-        // do not need to catch this here, we can wait until the inliner decides to continue
-        // inlining a second time.
+        // These always have MIR.
         InstanceKind::Shim(ShimKind::VTable(_))
         | InstanceKind::Shim(ShimKind::Reify(..))
         | InstanceKind::Shim(ShimKind::FnPtr(..))
@@ -776,38 +808,10 @@ fn check_mir_is_available<'tcx, I: Inliner<'tcx>>(
         | InstanceKind::Shim(ShimKind::FnAddrAsPtr(..))
         | InstanceKind::Shim(ShimKind::FnStaticInstance(..))
         | InstanceKind::Shim(ShimKind::FnStaticAsPtr(..))
-        | InstanceKind::Shim(ShimKind::FnPtrFromPtr(..)) => return Ok(()),
+        | InstanceKind::Shim(ShimKind::FnPtrFromPtr(..)) => {}
     }
 
-    if inliner.tcx().is_constructor(callee_def_id) {
-        trace!("constructors always have MIR");
-        // Constructor functions cannot cause a query cycle.
-        return Ok(());
-    }
-
-    if let Some(callee_def_id) = callee_def_id.as_local()
-        && !inliner.tcx().is_lang_item(inliner.tcx().parent(caller_def_id), LangItem::FnOnce)
-    {
-        // If we know for sure that the function we're calling will itself try to
-        // call us, then we avoid inlining that function.
-        let Some(cyclic_callees) = inliner.tcx().mir_callgraph_cyclic(caller_def_id.expect_local())
-        else {
-            return Err("call graph cycle detection bailed due to recursion limit");
-        };
-        if cyclic_callees.contains(&callee_def_id) {
-            debug!("query cycle avoidance");
-            return Err("caller might be reachable from callee");
-        }
-
-        Ok(())
-    } else {
-        // This cannot result in an immediate cycle since the callee MIR is from another crate
-        // and is already optimized. Any subsequent inlining may cause cycles, but we do
-        // not need to catch this here, we can wait until the inliner decides to continue
-        // inlining a second time.
-        trace!("functions from other crates always have MIR");
-        Ok(())
-    }
+    Ok(())
 }
 
 /// Returns an error if inlining is not possible based on codegen attributes alone. A success
@@ -831,7 +835,7 @@ fn check_codegen_attributes<'tcx, I: Inliner<'tcx>>(
     // Reachability pass defines which functions are eligible for inlining. Generally inlining
     // other functions is incorrect because they could reference symbols that aren't exported.
     let is_generic = callsite.callee.args.non_erasable_generics().next().is_some();
-    if !is_generic && !tcx.cross_crate_inlinable(callsite.callee.def_id()) {
+    if !is_generic && !inliner.is_cross_crate_inlinable(callsite.callee.def_id()) {
         return Err("not exported");
     }
 

@@ -152,7 +152,7 @@ fn make_shim<'tcx>(tcx: TyCtxt<'tcx>, shim: ty::ShimKind<'tcx>) -> Body<'tcx> {
                 ],
                 Some(MirPhase::Runtime(RuntimePhase::PostCleanup)),
             );
-            run_optimization_passes(tcx, &mut body);
+            run_optimization_passes(tcx, &mut body, None);
             debug!("make_shim({:?}) = {:?}", shim, body);
             return body;
         }
@@ -174,7 +174,7 @@ fn make_shim<'tcx>(tcx: TyCtxt<'tcx>, shim: ty::ShimKind<'tcx>) -> Body<'tcx> {
                 ],
                 Some(MirPhase::Runtime(RuntimePhase::PostCleanup)),
             );
-            run_optimization_passes(tcx, &mut body);
+            run_optimization_passes(tcx, &mut body, None);
             debug!("make_shim({:?}) = {:?}", shim, body);
             return body;
         }

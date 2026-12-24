@@ -8,7 +8,6 @@
 use std::intrinsics::simd::simd_shuffle;
 
 #[repr(simd)]
-#[derive(Debug, PartialEq)]
 struct Simd2([u8; 2]);
 
 #[repr(simd)]

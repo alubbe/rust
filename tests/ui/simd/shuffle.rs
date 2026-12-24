@@ -4,16 +4,33 @@
 //@[opt] compile-flags: -O
 #![feature(repr_simd, core_intrinsics)]
 #![allow(incomplete_features)]
-#![feature(adt_const_params)]
+#![feature(adt_const_params, structural_match)]
 
-use std::marker::ConstParamTy;
+use std::marker::{ConstParamTy, StructuralPartialEq};
 
 use std::intrinsics::simd::simd_shuffle;
 
 // not using `minisimd` because of the `ConstParamTy`
-#[derive(Copy, Clone, ConstParamTy, PartialEq, Eq)]
+#[derive(Copy, ConstParamTy, Eq)]
 #[repr(simd)]
 struct Simd<T, const N: usize>([T; N]);
+
+// These are not derived because the derived methods project into the SIMD type.
+impl<T: Copy, const N: usize> Clone for Simd<T, N> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T, const N: usize> StructuralPartialEq for Simd<T, N> {}
+
+impl<T: PartialEq, const N: usize> PartialEq for Simd<T, N> {
+    fn eq(&self, other: &Self) -> bool {
+        let this: *const Self = self;
+        let other: *const Self = other;
+        unsafe { *this.cast::<[T; N]>() == *other.cast::<[T; N]>() }
+    }
+}
 
 fn into_array<T, const N: usize>(v: Simd<T, N>) -> [T; N] {
     const { assert!(size_of::<Simd<T, N>>() == size_of::<[T; N]>()) }

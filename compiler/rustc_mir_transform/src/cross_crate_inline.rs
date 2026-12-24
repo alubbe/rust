@@ -9,13 +9,23 @@ use rustc_middle::ty::TyCtxt;
 use rustc_session::config::{InliningThreshold, OptLevel};
 use rustc_span::{bug, sym};
 
-use crate::{inline, pass_manager as pm};
+use crate::inline;
 
 pub(super) fn provide(providers: &mut Providers) {
     providers.cross_crate_inlinable = cross_crate_inlinable;
 }
 
 fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
+    is_cross_crate_inlinable(tcx, def_id, || Some(tcx.optimized_mir(def_id)))
+}
+
+/// Computes `cross_crate_inlinable`, taking the optimized MIR of `def_id` from `optimized_mir`
+/// if it is needed. Returns `false` if that returns `None`.
+pub(crate) fn is_cross_crate_inlinable<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: LocalDefId,
+    optimized_mir: impl FnOnce() -> Option<&'tcx Body<'tcx>>,
+) -> bool {
     let codegen_fn_attrs = tcx.codegen_fn_attrs(def_id);
     // If this has an extern indicator, then this function is globally shared and thus will not
     // generate cgu-internal copies which would make it cross-crate inlinable.
@@ -89,9 +99,8 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
     // Don't do any inference if codegen optimizations are disabled and also MIR inlining is not
     // enabled. This ensures that we do inference even if someone only passes -Zinline-mir,
     // which is less confusing than having to also enable -Copt-level=1.
-    let inliner_will_run =
-        pm::should_run_pass(&inline::Inline, &pm::PassCtx::for_body(tcx, def_id.to_def_id()))
-            || inline::ForceInline::should_run_pass_for_callee(tcx, def_id.to_def_id());
+    let inliner_will_run = inline::Inline::should_run_pass_for_body(tcx, def_id.to_def_id())
+        || inline::ForceInline::should_run_pass_for_callee(tcx, def_id.to_def_id());
     if matches!(tcx.sess.opts.optimize, OptLevel::No) && !inliner_will_run {
         return false;
     }
@@ -106,7 +115,9 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
         InliningThreshold::Never => return false,
     };
 
-    let mir = tcx.optimized_mir(def_id);
+    let Some(mir) = optimized_mir() else {
+        return false;
+    };
     let mut checker =
         CostChecker { tcx, callee_body: mir, calls: 0, statements: 0, landing_pads: 0, resumes: 0 };
     checker.visit_body(mir);

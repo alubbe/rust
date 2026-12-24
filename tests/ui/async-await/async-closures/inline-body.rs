@@ -2,9 +2,8 @@
 //@ compile-flags: -Zinline-mir
 //@ build-pass
 
-// Ensure that we don't hit a Steal ICE because we forgot to ensure
-// `mir_inliner_callees` for the synthetic by-move coroutine body since
-// its def-id wasn't previously being considered.
+// Ensure that we don't hit a Steal ICE for the synthetic by-move coroutine body,
+// whose def-id wasn't previously being considered by the MIR inliner.
 
 use std::future::Future;
 use std::pin::pin;

@@ -1,11 +1,7 @@
 //@ revisions: old next
 //@ ignore-compare-mode-next-solver (explicit revisions)
 //@[next] compile-flags: -Znext-solver
-//@[next] build-pass
-//@[old] build-fail
-//@[old] failure-status: 101
-//@[old] dont-check-compiler-stderr
-//@[old] known-bug: #146965
+//@ build-pass
 //@ compile-flags: --crate-type lib -C opt-level=3
 
 // A regression test for #146965. When considering to inline `fn no_bound`
@@ -16,7 +12,9 @@
 // again. This then causes us to fail to prove this where-bound.
 //
 // This is the case with both solvers, the new solver accepts it gracefully, while
-// the old solver ICEd in `fn codegen_select_candidate`.
+// the old solver ICEd in `fn codegen_select_candidate`. That happened while the MIR inliner
+// walked the call graph to avoid query cycles, which it no longer does. The old solver still
+// has the bug, this test just does not reach it anymore.
 
 pub trait Ring {
     type Element;
